@@ -132,6 +132,10 @@ def health_check():
 @app.post("/api/register")
 def register_doctor(doc: DoctorRegister):
     clean_username = doc.username.strip().lower()
+        if clean_username.startswith("sso_"):
+        raise HTTPException(
+            400, "Tên tài khoản không hợp lệ!"
+        )
     if not clean_username:
         raise HTTPException(status_code=400, detail="Tên tài khoản không được để trống!")
 
@@ -176,9 +180,17 @@ def login_doctor(doc: DoctorLogin, request: Request):
         "full_name": row[1],
         "hospital": row[2]
     }
+def require_login(request: Request):
+    username = request.session.get("user")
 
+    if not username:
+        raise HTTPException(401, "Vui lòng đăng nhập!")
+
+    return username
 @app.post("/api/diagnose")
-def diagnose_and_save(data: DiagnosticRequest):
+def diagnose_and_save(data: DiagnosticRequest, request: Request):
+    username = require_login(request)
+    data.doctor_username = username
     if len(data.features) != 30:
         raise HTTPException(status_code=400, detail="Cần nhập đủ 30 chỉ số giải phẫu.")
 
@@ -234,13 +246,17 @@ def diagnose_and_save(data: DiagnosticRequest):
         raise HTTPException(status_code=500, detail=f"Lỗi phân tích: {str(e)}")
 
 @app.get("/api/records/{doctor_username}")
-def get_doctor_records(doctor_username: str):
+def get_doctor_records(doctor_username: str, request: Request):
+    username = require_login(request)
+
+    if doctor_username != username:
+        raise HTTPException(403, "Không có quyền truy cập!")
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('''
         SELECT id, patient_id, patient_name, patient_age, diagnosis_date, result_label, is_benign, notes
         FROM patient_records WHERE doctor_username = ? ORDER BY id DESC
-    ''', (doctor_username.strip().lower(),))
+    ''',(username,))
     rows = cursor.fetchall()
     cursor.close()
     conn.close()
@@ -255,13 +271,17 @@ def get_doctor_records(doctor_username: str):
     return records
 
 @app.get("/api/records/{doctor_username}/export-csv")
-def export_patient_records_csv(doctor_username: str):
+def export_patient_records_csv(doctor_username: str, request: Request):
+    username = require_login(request)
+
+    if doctor_username != username:
+        raise HTTPException(403, "Không có quyền truy cập!")
     conn = get_db()
     cursor = conn.cursor()
     cursor.execute('''
         SELECT patient_id, patient_name, patient_age, diagnosis_date, result_label, notes
         FROM patient_records WHERE doctor_username = ? ORDER BY id DESC
-    ''', (doctor_username.strip().lower(),))
+    ''', (username,))
     rows = cursor.fetchall()
     cursor.close()
     conn.close()
@@ -281,14 +301,31 @@ def export_patient_records_csv(doctor_username: str):
     )
 
 @app.delete("/api/records/{record_id}")
-def delete_record(record_id: int):
+def delete_record(record_id: int, request: Request):
+    username = require_login(request)
+
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM patient_records WHERE id = ?", (record_id,))
-    conn.commit()
-    cursor.close()
-    conn.close()
-    return {"status": "success", "message": "Đã xóa hồ sơ bệnh nhân!"}
+
+    try:
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            DELETE FROM patient_records
+            WHERE id = ? AND doctor_username = ?
+        """, (record_id, username))
+
+        if cursor.rowcount == 0:
+            raise HTTPException(404, "Không tìm thấy hồ sơ!")
+
+        conn.commit()
+
+        return {
+            "status": "success",
+            "message": "Đã xóa hồ sơ bệnh nhân!"
+        }
+
+    finally:
+        conn.close()
 # ===== SSO tu DA4 =====
 
 DA4_URL = os.getenv(
