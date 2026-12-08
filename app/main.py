@@ -1,3 +1,7 @@
+import httpx
+
+from fastapi.responses import RedirectResponse
+from starlette.middleware.sessions import SessionMiddleware
 import os
 import sqlite3
 import io
@@ -16,6 +20,12 @@ app = FastAPI(
     title="Doctor Portal - Breast Cancer SVM Diagnostic System",
     description="Hệ thống hỗ trợ chẩn đoán dành cho Bác sĩ",
     version="3.3.0"
+)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.environ["SESSION_SECRET"],
+    same_site="lax",
+    https_only=True
 )
 
 app.add_middleware(
@@ -144,7 +154,7 @@ def register_doctor(doc: DoctorRegister):
         conn.close()
 
 @app.post("/api/login")
-def login_doctor(doc: DoctorLogin):
+def login_doctor(doc: DoctorLogin, request: Request):
     clean_username = doc.username.strip().lower()
     conn = get_db()
     cursor = conn.cursor()
@@ -155,6 +165,9 @@ def login_doctor(doc: DoctorLogin):
 
     if not row or not verify_password(doc.password, row[0]):
         raise HTTPException(status_code=401, detail="Tên đăng nhập hoặc mật khẩu không chính xác!")
+    request.session.clear()
+    request.session["user"] = clean_username
+    request.session["auth_source"] = "local"
 
     return {
         "status": "success",
@@ -275,7 +288,97 @@ def delete_record(record_id: int):
     cursor.close()
     conn.close()
     return {"status": "success", "message": "Đã xóa hồ sơ bệnh nhân!"}
+# ===== SSO tu DA4 =====
 
+DA4_URL = os.getenv(
+    "DA4_URL",
+    "https://mlhub-da4-app.onrender.com"
+).rstrip("/")
+
+
+@app.get("/sso/callback")
+async def sso_callback(request: Request, code: str):
+
+    secret = os.getenv("SSO_DA2_SECRET")
+
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Chưa cấu hình SSO_DA2_SECRET"
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                f"{DA4_URL}/api/sso/verify",
+                json={
+                    "code": code,
+                    "project": "da2",
+                    "client_secret": secret
+                }
+            )
+
+        response.raise_for_status()
+        username = response.json()["username"]
+
+    except (httpx.HTTPError, KeyError, ValueError):
+        raise HTTPException(
+            status_code=401,
+            detail="Mã SSO không hợp lệ hoặc đã hết hạn!"
+        )
+
+    # Phan biet tai khoan SSO voi tai khoan bac si cu
+    sso_username = "sso_" + username
+
+    request.session.clear()
+    request.session["user"] = sso_username
+    request.session["auth_source"] = "da4"
+
+    return RedirectResponse("/", status_code=303)
+
+
+@app.get("/api/me")
+def current_account(request: Request):
+
+    username = request.session.get("user")
+
+    if not username:
+        raise HTTPException(401, "Chưa đăng nhập")
+
+    if request.session.get("auth_source") == "da4":
+        return {
+            "username": username,
+            "full_name": username.removeprefix("sso_"),
+            "hospital": "ML Nexus",
+            "status": "success"
+        }
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT full_name, hospital FROM doctors WHERE username = ?",
+            (username,)
+        )
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        raise HTTPException(401, "Tài khoản không tồn tại")
+
+    return {
+        "username": username,
+        "full_name": row[0],
+        "hospital": row[1],
+        "status": "success"
+    }
+
+
+@app.post("/api/logout")
+def logout_account(request: Request):
+    request.session.clear()
+    return {"success": True}
 @app.get("/", response_class=HTMLResponse)
 def index():
     return """
@@ -763,7 +866,12 @@ def index():
             }
         }
 
-        function logout() { currentDoctor = null; renderNavbar(); showPage('auth-page'); }
+        async function logout() {
+            await fetch("/api/logout", { method: "POST" });
+            currentDoctor = null;
+            renderNavbar();
+            showPage("auth-page");
+}
 
         function showPage(pageId) {
             document.querySelectorAll('.page').forEach(p => p.classList.remove('active-page'));
@@ -860,8 +968,22 @@ def index():
                 alert("Lỗi khi xóa hồ sơ!");
             }
         }
+        async function restoreLogin() {
+    try {
+        const res = await fetch("/api/me");
+        if (!res.ok) return;
 
+        currentDoctor = await res.json();
         renderNavbar();
+        showPage("diagnose-page");
+
+    } catch (error) {
+        console.error("SSO session error:", error);
+    }
+}
+
+renderNavbar();
+restoreLogin();
     </script>
 </body>
 </html>
