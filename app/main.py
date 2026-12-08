@@ -308,7 +308,20 @@ def sso_start(request: Request):
         f"{DA4_URL}/sso/authorize/da2?{params}"
     )
 @app.get("/sso/callback")
-async def sso_callback(request: Request, code: str):
+async def sso_callback(
+    request: Request,
+    code: str,
+    state: str
+):
+    expected = request.session.pop("sso_state", None)
+
+    if not expected or not secrets.compare_digest(
+        expected.encode(), state.encode()
+    ):
+        raise HTTPException(
+            403,
+            "Phiên xác thực SSO không hợp lệ!"
+        )
 
     secret = os.getenv("SSO_DA2_SECRET")
 
