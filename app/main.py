@@ -132,7 +132,7 @@ def health_check():
 @app.post("/api/register")
 def register_doctor(doc: DoctorRegister):
     clean_username = doc.username.strip().lower()
-        if clean_username.startswith("sso_"):
+    if clean_username.startswith("sso_"):
         raise HTTPException(
             400, "Tên tài khoản không hợp lệ!"
         )
