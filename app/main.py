@@ -296,7 +296,17 @@ DA4_URL = os.getenv(
     "https://mlhub-da4-app.onrender.com"
 ).rstrip("/")
 
+@app.get("/sso/start")
+def sso_start(request: Request):
 
+    state = secrets.token_urlsafe(32)
+    request.session["sso_state"] = state
+
+    params = urlencode({"state": state})
+
+    return RedirectResponse(
+        f"{DA4_URL}/sso/authorize/da2?{params}"
+    )
 @app.get("/sso/callback")
 async def sso_callback(request: Request, code: str):
 
