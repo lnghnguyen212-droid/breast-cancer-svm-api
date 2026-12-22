@@ -3,14 +3,12 @@ import tempfile
 from starlette.middleware.sessions import SessionMiddleware
 import os
 import sqlite3
-import io
-import csv
 import joblib
 import numpy as np
 from datetime import datetime
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -192,61 +190,14 @@ def get_doctor_records(doctor_username: str, request: Request):
     return records
 
 @app.get("/api/records/{doctor_username}/export-csv")
-def export_patient_records_csv(doctor_username: str, request: Request):
-    username = guest_id(request)
+def export_disabled(doctor_username: str):
+    raise HTTPException(403, "Phiên khách không hỗ trợ xuất CSV.")
 
-    if doctor_username != username:
-        raise HTTPException(403, "Không có quyền truy cập!")
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute('''
-        SELECT patient_id, patient_name, patient_age, diagnosis_date, result_label, notes
-        FROM patient_records WHERE doctor_username = ? ORDER BY id DESC
-    ''', (username,))
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["Mã BN", "Họ Tên BN", "Tuổi", "Ngày Khám", "Kết Quả Chẩn Đoán", "Ghi Chú"])
-    for row in rows:
-        writer.writerow(row)
-
-    output.seek(0)
-    filename = f"danh_sach_benh_nhan_{doctor_username}.csv"
-    return StreamingResponse(
-        io.BytesIO(output.getvalue().encode('utf-8-sig')),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
-    )
 
 @app.delete("/api/records/{record_id}")
-def delete_record(record_id: int, request: Request):
-    username = guest_id(request)
+def delete_disabled(record_id: int):
+    raise HTTPException(403, "Phiên khách chỉ cho phép xóa toàn bộ phiên.")
 
-    conn = get_db()
-
-    try:
-        cursor = conn.cursor()
-
-        cursor.execute("""
-            DELETE FROM patient_records
-            WHERE id = ? AND doctor_username = ?
-        """, (record_id, username))
-
-        if cursor.rowcount == 0:
-            raise HTTPException(404, "Không tìm thấy hồ sơ!")
-
-        conn.commit()
-
-        return {
-            "status": "success",
-            "message": "Đã xóa hồ sơ bệnh nhân!"
-        }
-
-    finally:
-        conn.close()
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -542,7 +493,10 @@ def index():
     </div>
 
     <div class="main-container">
-        <p id="guest-info" role="status">Đang mở phiên khách…</p>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;justify-content:space-between;margin-bottom:16px">
+            <span id="guest-info" role="status">Đang mở phiên khách…</span>
+            <a class="btn btn-outline" href="https://breast-cancer-svm-api-6yrq.onrender.com/" target="_blank" rel="noopener noreferrer">Truy cập phiên bản đầy đủ ↗</a>
+        </div>
         <!-- 2. PHÂN TÍCH CHẨN ĐOÁN -->
         <div id="diagnose-page" class="page">
             <div class="card">
@@ -592,7 +546,7 @@ def index():
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
                     <h2 class="card-header" style="margin-bottom: 0; border-bottom: none; padding-bottom: 0;">Quản Lý Lịch Sử Bệnh Nhân</h2>
                     <div>
-                        <button class="btn btn-outline" onclick="exportCSV()" style="margin-right: 8px;">📥 Tải dữ liệu (CSV)</button>
+                        <button class="btn btn-outline" onclick="guestLimit()" style="margin-right: 8px;">🔒 Xuất CSV</button>
                         <button class="btn btn-outline" onclick="loadHistory()">🔄 Tải lại dữ liệu</button>
                     </div>
                 </div>
@@ -633,7 +587,7 @@ def index():
             const nav = document.getElementById('nav-menu');
             if (currentDoctor) {
                 nav.innerHTML = `
-                    <span class="doctor-badge">👨‍⚕️ ${currentDoctor.full_name} (${currentDoctor.hospital})</span>
+                    <span class="doctor-badge">Guest Mode · Chế độ trải nghiệm</span>
                     <a class="nav-link active" onclick="showPage('diagnose-page')">Chẩn đoán mới</a>
                     <a class="nav-link" onclick="showPage('history-page'); loadHistory();">Lịch sử bệnh nhân</a>
                     <a class="nav-link" onclick="logout()" style="color: var(--danger-red);">Xóa phiên</a>
@@ -642,6 +596,7 @@ def index():
         }
 
         async function logout() {
+            if (!confirm("Xóa toàn bộ lịch sử của phiên khách này?")) return;
             const res = await fetch("/api/logout", {method: "POST"});
             if (res.ok || res.status === 401) location.reload();
         }
@@ -716,7 +671,7 @@ def index():
                             <td>${r.diagnosis_date}</td>
                             <td><span class="${badgeClass}">${r.result_label}</span></td>
                             <td>${r.notes || '-'}</td>
-                            <td><button class="btn btn-danger" style="padding: 5px 12px; font-size:0.75rem;" onclick="deleteRecord(${r.id})">Xóa</button></td>
+                            <td><button class="btn btn-danger" style="padding: 5px 12px; font-size:0.75rem;" onclick="guestLimit()">🔒 Xóa</button></td>
                         </tr>
                     `;
                 });
@@ -725,22 +680,10 @@ def index():
             }
         }
 
-        function exportCSV() {
-            if (!currentDoctor) return alert("Vui lòng đăng nhập!");
-            window.location.href = `/api/records/${currentDoctor.username}/export-csv`;
+        function guestLimit() {
+            alert("Tính năng này dành cho người dùng đã đăng nhập. Hãy chọn “Truy cập phiên bản đầy đủ” để đăng nhập. Lịch sử demo sẽ không được chuyển sang tài khoản.");
         }
 
-        async function deleteRecord(id) {
-            if (!confirm("Bạn có chắc chắn muốn xóa hồ sơ này?")) return;
-            try {
-                const res = await fetch(`/api/records/${id}`, { method: 'DELETE' });
-                if (res.ok) {
-                    loadHistory();
-                }
-            } catch(err) {
-                alert("Lỗi khi xóa hồ sơ!");
-            }
-        }
         async function startGuest() {
             const info = document.getElementById("guest-info");
             try {
