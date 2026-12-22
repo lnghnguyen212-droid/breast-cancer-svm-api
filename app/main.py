@@ -1,20 +1,16 @@
-import httpx
 import secrets
-from urllib.parse import urlencode
-from fastapi.responses import RedirectResponse
+import tempfile
 from starlette.middleware.sessions import SessionMiddleware
 import os
 import sqlite3
 import io
 import csv
 import joblib
-import bcrypt
 import numpy as np
 from datetime import datetime
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -24,39 +20,17 @@ app = FastAPI(
 )
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.environ["SESSION_SECRET"],
+    secret_key=os.getenv("GUEST_SESSION_SECRET") or secrets.token_hex(32),
+    session_cookie="da2_guest",
+    max_age=7200,
     same_site="lax",
-    https_only=True
+    https_only=os.getenv("RENDER") == "true"
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Đường dẫn Database SQLite chuẩn
-if os.name == 'nt':
-    DB_PATH = os.path.join(os.path.dirname(__file__), "..", "artifacts", "doctor_portal.db")
-else:
-    DB_PATH = "/tmp/doctor_portal.db"
-
+# Guest service has its own temporary database.
+DB_PATH = os.path.join(tempfile.gettempdir(), "da2_guest.db")
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "artifacts", "breast_cancer_svm.joblib")
-
-def hash_password(password: str) -> str:
-    pwd_bytes = password.encode('utf-8')[:72]
-    salt = bcrypt.gensalt()
-    return bcrypt.hashpw(pwd_bytes, salt).decode('utf-8')
-
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    try:
-        pwd_bytes = plain_password.encode('utf-8')[:72]
-        hash_bytes = hashed_password.encode('utf-8')
-        return bcrypt.checkpw(pwd_bytes, hash_bytes)
-    except Exception:
-        return False
 
 def get_db():
     dirname = os.path.dirname(DB_PATH)
@@ -69,15 +43,6 @@ def init_db():
     try:
         conn = get_db()
         cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS doctors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                full_name TEXT NOT NULL,
-                hospital TEXT
-            );
-        ''')
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS patient_records (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,16 +71,6 @@ async def global_exception_handler(request: Request, exc: Exception):
         content={"detail": f"Lỗi hệ thống Server: {str(exc)}"}
     )
 
-class DoctorRegister(BaseModel):
-    username: str
-    password: str
-    full_name: str
-    hospital: Optional[str] = "Bệnh viện Đa khoa"
-
-class DoctorLogin(BaseModel):
-    username: str
-    password: str
-
 class DiagnosticRequest(BaseModel):
     doctor_username: str
     patient_id: str
@@ -129,67 +84,32 @@ class DiagnosticRequest(BaseModel):
 def health_check():
     return {"status": "ok", "db_path": DB_PATH, "model_exists": os.path.exists(MODEL_PATH)}
 
-@app.post("/api/register")
-def register_doctor(doc: DoctorRegister):
-    clean_username = doc.username.strip().lower()
-    if clean_username.startswith("sso_"):
-        raise HTTPException(
-            400, "Tên tài khoản không hợp lệ!"
-        )
-    if not clean_username:
-        raise HTTPException(status_code=400, detail="Tên tài khoản không được để trống!")
 
-    conn = get_db()
-    cursor = conn.cursor()
-    hashed_pwd = hash_password(doc.password)
-
-    try:
-        cursor.execute(
-            "INSERT INTO doctors (username, password_hash, full_name, hospital) VALUES (?, ?, ?, ?)",
-            (clean_username, hashed_pwd, doc.full_name.strip(), doc.hospital.strip() if doc.hospital else "")
-        )
-        conn.commit()
-        return {"status": "success", "message": "Đăng ký thành công!", "username": clean_username}
-    except sqlite3.IntegrityError:
-        raise HTTPException(status_code=400, detail="Tài khoản Bác sĩ này đã tồn tại trên hệ thống!")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi thao tác CSDL: {str(e)}")
-    finally:
-        cursor.close()
-        conn.close()
-
-@app.post("/api/login")
-def login_doctor(doc: DoctorLogin, request: Request):
-    clean_username = doc.username.strip().lower()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT password_hash, full_name, hospital FROM doctors WHERE username = ?", (clean_username,))
-    row = cursor.fetchone()
-    cursor.close()
-    conn.close()
-
-    if not row or not verify_password(doc.password, row[0]):
-        raise HTTPException(status_code=401, detail="Tên đăng nhập hoặc mật khẩu không chính xác!")
-    request.session.clear()
-    request.session["user"] = clean_username
-    request.session["auth_source"] = "local"
-
-    return {
-        "status": "success",
-        "username": clean_username,
-        "full_name": row[1],
-        "hospital": row[2]
-    }
-def require_login(request: Request):
-    username = request.session.get("user")
-
+def guest_id(request: Request):
+    username = request.session.get("guest_id")
     if not username:
-        raise HTTPException(401, "Vui lòng đăng nhập!")
-
+        raise HTTPException(401, "Phiên khách đã hết hạn. Hãy tải lại trang.")
     return username
+
+
+@app.get("/api/me")
+def current_account(request: Request):
+    if "guest_id" not in request.session:
+        request.session["guest_id"] = "guest_" + secrets.token_hex(24)
+    return {"username": guest_id(request), "full_name": "Khách", "hospital": "Demo"}
+
+
+@app.post("/api/logout")
+def logout_account(request: Request):
+    with get_db() as conn:
+        conn.execute("DELETE FROM patient_records WHERE doctor_username = ?", (guest_id(request),))
+    request.session.clear()
+    return {"success": True}
+
+
 @app.post("/api/diagnose")
 def diagnose_and_save(data: DiagnosticRequest, request: Request):
-    username = require_login(request)
+    username = guest_id(request)
     data.doctor_username = username
     if len(data.features) != 30:
         raise HTTPException(status_code=400, detail="Cần nhập đủ 30 chỉ số giải phẫu.")
@@ -226,6 +146,7 @@ def diagnose_and_save(data: DiagnosticRequest, request: Request):
 
         conn = get_db()
         cursor = conn.cursor()
+        cursor.execute("DELETE FROM patient_records WHERE diagnosis_date < datetime('now','localtime','-2 hours')")
         cursor.execute('''
             INSERT INTO patient_records 
             (doctor_username, patient_id, patient_name, patient_age, diagnosis_date, result_label, is_benign, notes)
@@ -247,7 +168,7 @@ def diagnose_and_save(data: DiagnosticRequest, request: Request):
 
 @app.get("/api/records/{doctor_username}")
 def get_doctor_records(doctor_username: str, request: Request):
-    username = require_login(request)
+    username = guest_id(request)
 
     if doctor_username != username:
         raise HTTPException(403, "Không có quyền truy cập!")
@@ -272,7 +193,7 @@ def get_doctor_records(doctor_username: str, request: Request):
 
 @app.get("/api/records/{doctor_username}/export-csv")
 def export_patient_records_csv(doctor_username: str, request: Request):
-    username = require_login(request)
+    username = guest_id(request)
 
     if doctor_username != username:
         raise HTTPException(403, "Không có quyền truy cập!")
@@ -302,7 +223,7 @@ def export_patient_records_csv(doctor_username: str, request: Request):
 
 @app.delete("/api/records/{record_id}")
 def delete_record(record_id: int, request: Request):
-    username = require_login(request)
+    username = guest_id(request)
 
     conn = get_db()
 
@@ -326,123 +247,10 @@ def delete_record(record_id: int, request: Request):
 
     finally:
         conn.close()
-# ===== SSO tu DA4 =====
 
-DA4_URL = os.getenv(
-    "DA4_URL",
-    "https://mlhub-da4-app.onrender.com"
-).rstrip("/")
-
-@app.get("/sso/start")
-def sso_start(request: Request):
-
-    state = secrets.token_urlsafe(32)
-    request.session["sso_state"] = state
-
-    params = urlencode({"state": state})
-
-    return RedirectResponse(
-        f"{DA4_URL}/sso/authorize/da2?{params}"
-    )
-@app.get("/sso/callback")
-async def sso_callback(
-    request: Request,
-    code: str,
-    state: str
-):
-    expected = request.session.pop("sso_state", None)
-
-    if not expected or not secrets.compare_digest(
-        expected.encode(), state.encode()
-    ):
-        raise HTTPException(
-            403,
-            "Phiên xác thực SSO không hợp lệ!"
-        )
-
-    secret = os.getenv("SSO_DA2_SECRET")
-
-    if not secret:
-        raise HTTPException(
-            status_code=503,
-            detail="Chưa cấu hình SSO_DA2_SECRET"
-        )
-
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                f"{DA4_URL}/api/sso/verify",
-                json={
-                    "code": code,
-                    "project": "da2",
-                    "client_secret": secret
-                }
-            )
-
-        response.raise_for_status()
-        username = response.json()["username"]
-
-    except (httpx.HTTPError, KeyError, ValueError):
-        raise HTTPException(
-            status_code=401,
-            detail="Mã SSO không hợp lệ hoặc đã hết hạn!"
-        )
-
-    # Phan biet tai khoan SSO voi tai khoan bac si cu
-    sso_username = "sso_" + username
-
-    request.session.clear()
-    request.session["user"] = sso_username
-    request.session["auth_source"] = "da4"
-
-    return RedirectResponse("/", status_code=303)
-
-
-@app.get("/api/me")
-def current_account(request: Request):
-
-    username = request.session.get("user")
-
-    if not username:
-        raise HTTPException(401, "Chưa đăng nhập")
-
-    if request.session.get("auth_source") == "da4":
-        return {
-            "username": username,
-            "full_name": username.removeprefix("sso_"),
-            "hospital": "ML Nexus",
-            "status": "success"
-        }
-
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT full_name, hospital FROM doctors WHERE username = ?",
-            (username,)
-        )
-        row = cursor.fetchone()
-    finally:
-        conn.close()
-
-    if not row:
-        raise HTTPException(401, "Tài khoản không tồn tại")
-
-    return {
-        "username": username,
-        "full_name": row[0],
-        "hospital": row[1],
-        "status": "success"
-    }
-
-
-@app.post("/api/logout")
-def logout_account(request: Request):
-    request.session.clear()
-    return {"success": True}
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return """
+    return r"""
 <!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -734,38 +542,7 @@ def index():
     </div>
 
     <div class="main-container">
-        <!-- 1. ĐĂNG NHẬP / ĐĂNG KÝ -->
-        <div id="auth-page" class="page active-page">
-            <div class="card" style="max-width: 450px; margin: 20px auto;">
-                <h2 class="card-header" id="auth-title" style="text-align: center;">Đăng Nhập Bác Sĩ</h2>
-                <form id="auth-form" onsubmit="handleAuth(event)">
-                    <div class="form-group" style="margin-bottom: 18px;">
-                        <label>Tài khoản Bác sĩ</label>
-                        <input type="text" id="auth-username" required placeholder="dr_nguyen">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 18px;">
-                        <label>Mật khẩu</label>
-                        <input type="password" id="auth-password" required>
-                    </div>
-                    <div id="register-fields" style="display: none;">
-                        <div class="form-group" style="margin-bottom: 18px;">
-                            <label>Họ và Tên Bác sĩ</label>
-                            <input type="text" id="auth-fullname" placeholder="BS. Nguyễn Văn A">
-                        </div>
-                        <div class="form-group" style="margin-bottom: 18px;">
-                            <label>Bệnh viện / Phòng khám</label>
-                            <input type="text" id="auth-hospital" placeholder="Bệnh viện Đà Nẵng">
-                        </div>
-                    </div>
-                    <button type="submit" class="btn" style="width: 100%; margin-top: 10px;" id="auth-submit-btn">Đăng Nhập ➔</button>
-                </form>
-                <div style="text-align: center; margin-top: 20px; font-size: 0.82rem;">
-                    <span id="auth-toggle-text">Chưa có tài khoản Bác sĩ?</span>
-                    <a href="#" onclick="toggleAuthMode()" style="color: var(--app-black); font-weight: 700; text-decoration: underline;" id="auth-toggle-link"> Đăng ký ngay</a>
-                </div>
-            </div>
-        </div>
-
+        <p id="guest-info" role="status">Đang mở phiên khách…</p>
         <!-- 2. PHÂN TÍCH CHẨN ĐOÁN -->
         <div id="diagnose-page" class="page">
             <div class="card">
@@ -846,72 +623,11 @@ def index():
 
     <script>
         let currentDoctor = null;
-        let isRegisterMode = false;
         const default30 = [
             14.12, 19.28, 91.96, 654.88, 0.096, 0.104, 0.088, 0.048, 0.181, 0.062,
             0.405, 1.216, 2.866, 40.33, 0.007, 0.025, 0.031, 0.011, 0.020, 0.003,
             16.26, 25.67, 107.2, 880.58, 0.132, 0.254, 0.272, 0.114, 0.290, 0.083
         ];
-
-        function toggleAuthMode(forceLogin = false) {
-            if (forceLogin) {
-                isRegisterMode = false;
-            } else {
-                isRegisterMode = !isRegisterMode;
-            }
-            document.getElementById('auth-title').innerText = isRegisterMode ? "Đăng Ký Tài Khoản Bác Sĩ" : "Đăng Nhập Bác Sĩ";
-            document.getElementById('register-fields').style.display = isRegisterMode ? "block" : "none";
-            document.getElementById('auth-submit-btn').innerText = isRegisterMode ? "Đăng Ký Tài Khoản" : "Đăng Nhập ➔";
-            document.getElementById('auth-toggle-text').innerText = isRegisterMode ? "Đã có tài khoản Bác sĩ?" : "Chưa có tài khoản Bác sĩ?";
-            document.getElementById('auth-toggle-link').innerText = isRegisterMode ? " Đăng nhập" : " Đăng ký ngay";
-        }
-
-        async function handleAuth(event) {
-            event.preventDefault();
-            const u = document.getElementById('auth-username').value;
-            const p = document.getElementById('auth-password').value;
-
-            if (isRegisterMode) {
-                const fn = document.getElementById('auth-fullname').value || "Bác sĩ";
-                const hp = document.getElementById('auth-hospital').value || "Bệnh viện";
-                try {
-                    const res = await fetch('/api/register', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({ username: u, password: p, full_name: fn, hospital: hp })
-                    });
-                    let data = await res.json();
-                    if (res.ok) {
-                        alert(`✅ ĐĂNG KÝ THÀNH CÔNG!\n\nTài khoản: ${data.username}\n\nHệ thống chuyển sang màn hình Đăng Nhập.`);
-                        toggleAuthMode(true);
-                        document.getElementById('auth-username').value = data.username;
-                        document.getElementById('auth-password').value = p;
-                    } else {
-                        alert("❌ Lỗi: " + (data.detail || "Tài khoản đã tồn tại!"));
-                    }
-                } catch(err) {
-                    alert("❌ Lỗi mạng hoặc kết nối máy chủ không phản hồi!");
-                }
-            } else {
-                try {
-                    const res = await fetch('/api/login', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({ username: u, password: p })
-                    });
-                    let data = await res.json();
-                    if (res.ok) {
-                        currentDoctor = data;
-                        renderNavbar();
-                        showPage('diagnose-page');
-                    } else {
-                        alert("❌ Lỗi đăng nhập: " + (data.detail || "Sai thông tin!"));
-                    }
-                } catch(err) {
-                    alert("❌ Lỗi kết nối!");
-                }
-            }
-        }
 
         function renderNavbar() {
             const nav = document.getElementById('nav-menu');
@@ -920,19 +636,15 @@ def index():
                     <span class="doctor-badge">👨‍⚕️ ${currentDoctor.full_name} (${currentDoctor.hospital})</span>
                     <a class="nav-link active" onclick="showPage('diagnose-page')">Chẩn đoán mới</a>
                     <a class="nav-link" onclick="showPage('history-page'); loadHistory();">Lịch sử bệnh nhân</a>
-                    <a class="nav-link" onclick="logout()" style="color: var(--danger-red);">Đăng xuất</a>
+                    <a class="nav-link" onclick="logout()" style="color: var(--danger-red);">Xóa phiên</a>
                 `;
-            } else {
-                nav.innerHTML = `<a class="nav-link active" onclick="showPage('auth-page')">Đăng nhập Bác sĩ</a>`;
             }
         }
 
         async function logout() {
-            await fetch("/api/logout", { method: "POST" });
-            currentDoctor = null;
-            renderNavbar();
-            showPage("auth-page");
-}
+            const res = await fetch("/api/logout", {method: "POST"});
+            if (res.ok || res.status === 401) location.reload();
+        }
 
         function showPage(pageId) {
             document.querySelectorAll('.page').forEach(p => p.classList.remove('active-page'));
@@ -1029,23 +741,22 @@ def index():
                 alert("Lỗi khi xóa hồ sơ!");
             }
         }
-        async function restoreLogin() {
-    try {
-        const res = await fetch("/api/me");
-        if (!res.ok) return;
-
-        currentDoctor = await res.json();
-        renderNavbar();
-        showPage("diagnose-page");
-
-    } catch (error) {
-        console.error("SSO session error:", error);
-    }
-}
-
-renderNavbar();
-restoreLogin();
+        async function startGuest() {
+            const info = document.getElementById("guest-info");
+            try {
+                const res = await fetch("/api/me", {cache: "no-store"});
+                if (!res.ok) throw new Error();
+                currentDoctor = await res.json();
+                renderNavbar();
+                showPage("diagnose-page");
+                info.textContent = "Bản demo • Chỉ dùng dữ liệu giả. Bấm Xóa phiên để xóa lịch sử và bắt đầu lại.";
+            } catch {
+                info.textContent = "Không mở được phiên khách. Vui lòng tải lại trang.";
+            }
+        }
+        startGuest();
     </script>
 </body>
 </html>
     """
+
