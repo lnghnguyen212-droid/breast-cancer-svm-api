@@ -470,6 +470,21 @@ def index():
             border-top: 1px solid var(--app-border);
         }
     </style>
+<style>
+    #access-choice{--accent:#75e5da;box-sizing:border-box;width:min(416px,92vw);max-height:92dvh;inset:0;margin:auto;padding:clamp(20px,5vw,34px);background:linear-gradient(145deg,#1b253e,#0d1425);color:white;border:1px solid #ffffff30;border-radius:24px;box-shadow:0 30px 90px #0006;font:16px/1.5 system-ui,sans-serif;text-align:center}
+    #access-choice:not([open]){display:none}
+    #access-choice[open]{display:block}
+    #access-choice::backdrop{background:#050a19aa;backdrop-filter:blur(8px)}
+    body:has(#access-choice[open]){overflow:hidden}
+    #access-choice .access-name{color:var(--accent);font-size:14px;font-weight:700;letter-spacing:1px}
+    #access-choice h2{font:700 27px/1.3 system-ui;margin:12px 0;color:white}
+    #access-choice p{font:15px/1.55 system-ui;color:#c6cfe2;margin:0 0 24px}
+    #access-choice a,#access-choice button{display:block;box-sizing:border-box;width:100%;font:650 15px/1.4 system-ui;padding:13px 6px;cursor:pointer;border:1px solid var(--accent);border-radius:14px;text-decoration:none;background:var(--accent);color:#10162a}
+    #access-choice span{display:block;margin:10px auto;color:#aebbd6;font-size:13px}
+    #access-choice button{color:var(--accent);background:transparent}
+    #access-choice button:hover{background:#ffffff12}
+    #access-choice :focus-visible{outline:2px solid white;outline-offset:3px}
+    </style>
 </head>
 <body>
 
@@ -697,7 +712,27 @@ def index():
                 info.textContent = "Không mở được phiên khách. Vui lòng tải lại trang.";
             }
         }
-        startGuest();
+
+    </script>
+
+    <dialog id="access-choice" aria-labelledby="access-title" aria-describedby="access-desc">
+        <div class="access-name">Breast Cancer SVM</div>
+        <h2 id="access-title">Chào mừng bạn</h2>
+        <p id="access-desc">Thử phân loại bằng dữ liệu mẫu. Chế độ khách chỉ giữ lịch sử trong phiên.</p>
+        <a href="https://breast-cancer-svm-api-6yrq.onrender.com/">Đăng nhập ↗</a>
+        <span>hoặc</span>
+        <button type="button" id="continue-guest">Tiếp tục với tư cách khách</button>
+    </dialog>
+    <script>
+    (() => {
+        const box = document.getElementById("access-choice");
+        box.addEventListener("cancel", event => event.preventDefault());
+        box.querySelector("button").addEventListener("click", () => {
+            box.close();
+            startGuest();
+        });
+        box.showModal();
+    })();
     </script>
 </body>
 </html>
